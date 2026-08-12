@@ -1,0 +1,11 @@
+# Local Python environment
+.venv/
+__pycache__/
+*.py[cod]
+
+# Benchmark artifacts
+kimi_kda_prefill_reference/
+*.stablehlo.txt
+*.optimized_hlo.txt
+*_latency.csv
+xprof_*/
