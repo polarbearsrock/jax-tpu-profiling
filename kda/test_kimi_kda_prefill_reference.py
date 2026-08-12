@@ -36,8 +36,9 @@ from kimi_kda_prefill_reference import (  # noqa: E402
     l2_normalize,
 )
 
-# fp32 eps is ~1.2e-7; the implementation computes in fp32 internally whatever
-# the config dtype says, so that is the floor for any fp64 comparison.
+# The recurrence follows `state_dtype`, but the surrounding ops (l2_normalize,
+# kda_log_decay, gated_rms_norm) cast to fp32 regardless of the config dtype.
+# fp32 eps is ~1.2e-7, so that is the floor for any comparison against fp64.
 FP32_TOL = 1e-6
 
 
@@ -289,9 +290,7 @@ def test_gated_rms_norm_normalizes_before_gating():
     norm_then_gate = rms_normalize(z) * weight * _sigmoid(gate)
     gate_then_norm = rms_normalize(z * _sigmoid(gate)) * weight
 
-    actual = gated_rms_norm(
-        jnp.asarray(z), jnp.asarray(gate), jnp.asarray(weight), eps
-    )
+    actual = gated_rms_norm(jnp.asarray(z), jnp.asarray(gate), jnp.asarray(weight), eps)
 
     assert rel_err(actual, norm_then_gate) < FP32_TOL
     assert rel_err(actual, gate_then_norm) > 1e-3

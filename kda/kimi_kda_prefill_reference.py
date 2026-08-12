@@ -115,12 +115,15 @@ def causal_short_conv_silu(x, weight):
     return jax.nn.silu(y)
 
 
-def kda_decay(g, A_log, dt_bias, lower_bound):
+def kda_log_decay(g, A_log, dt_bias, lower_bound):
     """Per-channel forget gate, in FLA's lower-bounded ("safe gate") form.
 
         log_alpha = lower_bound * sigmoid(exp(A_log) * (g + dt_bias))
 
-    Kimi-K3 sets `gate_lower_bound = -5.0`, so alpha lands in [exp(-5), 1).
+    Kimi-K3 sets `gate_lower_bound = -5.0`, so log_alpha lands in (-5, 0).
+
+    The chunked kernel works in log space throughout, hence this split; see
+    `kda_decay` for the alpha the per-token recurrence wants.
 
     Args:
         g: [B, S, H, D] raw gate, the output of the f_a/f_b bottleneck.
@@ -129,13 +132,17 @@ def kda_decay(g, A_log, dt_bias, lower_bound):
         lower_bound: scalar, the most negative value log_alpha may take.
 
     Returns:
-        alpha as [B, S, H, D] fp32.
+        log_alpha as [B, S, H, D] fp32.
     """
     a = jnp.exp(A_log.astype(jnp.float32))[None, None, :, None]
     bias = dt_bias.astype(jnp.float32)[None, None]
 
-    log_alpha = lower_bound * jax.nn.sigmoid(a * (g.astype(jnp.float32) + bias))
-    return jnp.exp(log_alpha)
+    return lower_bound * jax.nn.sigmoid(a * (g.astype(jnp.float32) + bias))
+
+
+def kda_decay(g, A_log, dt_bias, lower_bound):
+    """alpha = exp(log_alpha), as [B, S, H, D] fp32 in [exp(lower_bound), 1)."""
+    return jnp.exp(kda_log_decay(g, A_log, dt_bias, lower_bound))
 
 
 def gated_rms_norm(x, gate, weight, eps):
@@ -198,7 +205,8 @@ def kda_recurrence(q, k, v, alpha, beta, *, scale, state_dtype, out_dtype):
     batch, _, heads, head_dim = q.shape
 
     def step(state, xs):
-        q_t, k_t, v_t, alpha_t, beta_t = (a.astype(jnp.float32) for a in xs)
+        # Work in the state's dtype so `state_dtype` can widen as well as narrow.
+        q_t, k_t, v_t, alpha_t, beta_t = (a.astype(state_dtype) for a in xs)
 
         # Diag(alpha) @ S. alpha indexes the key axis, i.e. axis -2 of the state.
         decayed = state * alpha_t[..., :, None]
@@ -370,7 +378,7 @@ def allocate_parameters(config):
 # ============================================================================
 
 
-def compile_and_dump_hlo(kda_fn, x, params, outdir, seq_len):
+def compile_and_dump_hlo(kda_fn, x, params, outdir, seq_len, name="kda_prefill"):
     """AOT-compile the layer and write StableHLO plus optimized HLO to `outdir`."""
     print("\nCompiling...")
     start = time.perf_counter()
@@ -380,7 +388,7 @@ def compile_and_dump_hlo(kda_fn, x, params, outdir, seq_len):
 
     print(f"Compile time: {time.perf_counter() - start:.3f} s")
 
-    stablehlo_path = outdir / f"kda_prefill_s{seq_len}.stablehlo.txt"
+    stablehlo_path = outdir / f"{name}_s{seq_len}.stablehlo.txt"
     stablehlo_path.write_text(lowered.as_text())
     print("StableHLO:", stablehlo_path)
 
@@ -390,7 +398,7 @@ def compile_and_dump_hlo(kda_fn, x, params, outdir, seq_len):
         print("Optimized HLO unavailable:", repr(e))
     else:
         if optimized:
-            optimized_path = outdir / f"kda_prefill_s{seq_len}.optimized_hlo.txt"
+            optimized_path = outdir / f"{name}_s{seq_len}.optimized_hlo.txt"
             optimized_path.write_text(optimized)
             print("Optimized HLO:", optimized_path)
 
@@ -440,11 +448,13 @@ def write_latency_csv(path, times_ms):
     print("Latency CSV:", path)
 
 
-def run_profile(compiled, x, params, outdir, seq_len, batch, profile_iters):
+def run_profile(
+    compiled, x, params, outdir, seq_len, batch, profile_iters, name="kda_prefill"
+):
     """Capture an XProf trace over `profile_iters` pipelined executions."""
     print("\nProfile iterations:", profile_iters)
 
-    profile_dir = outdir / f"xprof_kda_s{seq_len}"
+    profile_dir = outdir / f"xprof_{name}_s{seq_len}"
     profile_dir.mkdir(parents=True, exist_ok=True)
 
     options = jax.profiler.ProfileOptions()
@@ -459,7 +469,7 @@ def run_profile(compiled, x, params, outdir, seq_len, batch, profile_iters):
 
     with (
         jax.profiler.trace(str(profile_dir), profiler_options=options),
-        jax.profiler.TraceAnnotation(f"kimi_kda_prefill_B{batch}_S{seq_len}"),
+        jax.profiler.TraceAnnotation(f"{name}_B{batch}_S{seq_len}"),
     ):
         # Dispatch is async, so this keeps the device saturated.
         for _ in range(profile_iters):
@@ -471,6 +481,7 @@ def run_profile(compiled, x, params, outdir, seq_len, batch, profile_iters):
 
 def run_experiment(
     config,
+    kda_fn,
     batch,
     seq_len,
     warmup,
@@ -478,9 +489,18 @@ def run_experiment(
     profile,
     requested_profile_iters,
     outdir,
+    title="Kimi-K3 KDA Prefill — JAX Reference",
+    name="kda_prefill",
+    extra_settings=(),
 ):
+    """Compile, time and optionally profile `kda_fn`, writing artifacts to `outdir`.
+
+    `name` prefixes every artifact so variants of the layer can be profiled into
+    the same directory without clobbering each other. `extra_settings` is a list
+    of (label, value) pairs appended to the banner.
+    """
     print("\n" + "=" * 72)
-    print("Kimi-K3 KDA Prefill — JAX Reference")
+    print(title)
     print("=" * 72)
 
     settings = [
@@ -494,6 +514,7 @@ def run_experiment(
         ("Gate lower bound", config.gate_lower_bound),
         ("Input dtype", config.dtype.__name__),
         ("State dtype", config.state_dtype.__name__),
+        *extra_settings,
     ]
     for label, value in settings:
         print(f"{label + ':':<20}{value}")
@@ -504,11 +525,11 @@ def run_experiment(
     x.block_until_ready()
     print("Input:", x.shape)
 
-    compiled = compile_and_dump_hlo(build_kda_fn(config), x, params, outdir, seq_len)
+    compiled = compile_and_dump_hlo(kda_fn, x, params, outdir, seq_len, name)
 
     times_ms = measure_latency(compiled, x, params, warmup, iters)
     median_ms = report_latency(times_ms, batch, seq_len)
-    write_latency_csv(outdir / f"kda_prefill_s{seq_len}_latency.csv", times_ms)
+    write_latency_csv(outdir / f"{name}_s{seq_len}_latency.csv", times_ms)
 
     if not profile:
         return
@@ -517,7 +538,7 @@ def run_experiment(
     profile_iters = requested_profile_iters or max(20, round(1000.0 / median_ms))
     print(f"Expected profiled compute: {profile_iters * median_ms / 1000:.2f} s")
 
-    run_profile(compiled, x, params, outdir, seq_len, batch, profile_iters)
+    run_profile(compiled, x, params, outdir, seq_len, batch, profile_iters, name)
 
 
 # ============================================================================
@@ -525,8 +546,9 @@ def run_experiment(
 # ============================================================================
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def build_arg_parser(description, default_outdir):
+    """Argument parser shared by every KDA benchmark variant."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--seq", type=int, default=256)
     parser.add_argument("--warmup", type=int, default=5)
@@ -538,7 +560,7 @@ def main():
         default=0,
         help="0 = choose enough iterations for about one second of device work.",
     )
-    parser.add_argument("--outdir", type=str, default="kimi_kda_prefill_reference")
+    parser.add_argument("--outdir", type=str, default=default_outdir)
     parser.add_argument(
         "--allow-cpu",
         action="store_true",
@@ -547,29 +569,44 @@ def main():
             "profile output from a CPU/GPU run say nothing about TPU behavior."
         ),
     )
-    args = parser.parse_args()
+    return parser
 
+
+def check_backend(allow_cpu):
+    """Print the JAX environment and enforce the TPU requirement."""
     backend = jax.default_backend()
     print("JAX:", jax.__version__)
     print("Backend:", backend)
     print("Devices:", jax.devices())
 
-    if backend != "tpu":
-        if not args.allow_cpu:
-            raise RuntimeError(
-                f"Backend is {backend!r}, not 'tpu'. This benchmark targets TPU; "
-                "pass --allow-cpu to run anyway (correctness checks only)."
-            )
-        print(
-            f"\nWARNING: running on {backend!r}. Reported latency is meaningless.\n"
-            "         Full Kimi-K3 shapes are slow off-TPU; try a short --seq."
+    if backend == "tpu":
+        return
+
+    if not allow_cpu:
+        raise RuntimeError(
+            f"Backend is {backend!r}, not 'tpu'. This benchmark targets TPU; "
+            "pass --allow-cpu to run anyway (correctness checks only)."
         )
+    print(
+        f"\nWARNING: running on {backend!r}. Reported latency is meaningless.\n"
+        "         Full Kimi-K3 shapes are slow off-TPU; try a short --seq."
+    )
+
+
+def main():
+    parser = build_arg_parser(
+        __doc__.splitlines()[0], default_outdir="kimi_kda_prefill_reference"
+    )
+    args = parser.parse_args()
+
+    check_backend(args.allow_cpu)
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
     run_experiment(
         config=KIMI_K3,
+        kda_fn=build_kda_fn(KIMI_K3),
         batch=args.batch,
         seq_len=args.seq,
         warmup=args.warmup,
